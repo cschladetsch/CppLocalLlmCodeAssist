@@ -150,6 +150,28 @@ int ChatServer::Run() {
         }
     }
 
+    // Catches anything that escapes a handler and would otherwise become a
+    // bare, unlogged 500 from cpp-httplib's own internal dispatcher (the
+    // failure mode this whole patch is about - see the try/catches added
+    // below for the actual per-request handling; this is the backstop for
+    // whatever those don't catch, e.g. exceptions thrown by cpp-httplib's
+    // own machinery around a handler rather than inside one).
+    svr.set_exception_handler(
+        [](const httplib::Request& req, httplib::Response& res, std::exception_ptr ep) {
+            std::string message;
+            try {
+                if (ep) std::rethrow_exception(ep);
+            } catch (const std::exception& e) {
+                message = e.what();
+            } catch (...) {
+                message = "unknown exception";
+            }
+            spdlog::error("ChatServer: unhandled exception on {} {}: {}", req.method, req.path,
+                          message);
+            res.status = 500;
+            res.set_content(json{{"error", message}}.dump(), "application/json");
+        });
+
     // GET /api/models -- model tags Ollama currently has pulled locally,
     // for the chat UI's model-switcher dropdown. Also returns a curated
     // list of suggested-but-not-pulled models with approximate download
@@ -243,39 +265,55 @@ int ChatServer::Run() {
                     return false;
                 }
 
-                httplib::Client ollama(config_.ollamaHost, config_.ollamaPort);
-                ollama.set_read_timeout(60, 0);
-                ollama.set_write_timeout(3600, 0);  // pulls can take a long time
-                ollama.set_connection_timeout(10, 0);
+                // Everything below used to run unguarded: any exception
+                // thrown while building/serializing `out` or talking to
+                // Ollama escaped into cpp-httplib's chunked-transfer
+                // machinery, which (per this file's ChatServer::Run,
+                // see the exception handler registered above) reports it
+                // as a bare, unlogged HTTP 500 to the client. Catching
+                // here means the client instead gets a proper ndjson
+                // {"error": ...} line, and the real cause is logged.
+                try {
+                    httplib::Client ollama(config_.ollamaHost, config_.ollamaPort);
+                    ollama.set_read_timeout(60, 0);
+                    ollama.set_write_timeout(3600, 0);  // pulls can take a long time
+                    ollama.set_connection_timeout(10, 0);
 
-                httplib::Request pullReq;
-                pullReq.method = "POST";
-                pullReq.path = "/api/pull";
-                pullReq.set_header("Content-Type", "application/json");
-                pullReq.body = out.dump();
-                bool forwardedError = false;
-                pullReq.response_handler = [&sink, &forwardedError](const httplib::Response& r) {
-                    if (r.status >= 200 && r.status < 300) {
-                        return true;
+                    httplib::Request pullReq;
+                    pullReq.method = "POST";
+                    pullReq.path = "/api/pull";
+                    pullReq.set_header("Content-Type", "application/json");
+                    pullReq.body = out.dump();
+                    bool forwardedError = false;
+                    pullReq.response_handler = [&sink, &forwardedError](const httplib::Response& r) {
+                        if (r.status >= 200 && r.status < 300) {
+                            return true;
+                        }
+                        WriteNdjsonError(sink, "Ollama returned HTTP " + std::to_string(r.status));
+                        forwardedError = true;
+                        return false;
+                    };
+                    pullReq.content_receiver = [&sink](const char* data, size_t len, uint64_t,
+                                                        uint64_t) -> bool {
+                        return sink.write(data, len);
+                    };
+
+                    auto pullRes = ollama.send(pullReq);
+                    if (!pullRes && !forwardedError) {
+                        std::string message = pullRes.error() == httplib::Error::Read
+                                                  ? "Ollama did not send pull progress for 60 seconds"
+                                                  : "Ollama pull request failed: " +
+                                                        httplib::to_string(pullRes.error());
+                        WriteNdjsonError(sink, message);
+                        spdlog::error("ChatServer: /api/pull proxy failed: {}",
+                                      httplib::to_string(pullRes.error()));
                     }
-                    WriteNdjsonError(sink, "Ollama returned HTTP " + std::to_string(r.status));
-                    forwardedError = true;
-                    return false;
-                };
-                pullReq.content_receiver = [&sink](const char* data, size_t len, uint64_t,
-                                                    uint64_t) -> bool {
-                    return sink.write(data, len);
-                };
-
-                auto pullRes = ollama.send(pullReq);
-                if (!pullRes && !forwardedError) {
-                    std::string message = pullRes.error() == httplib::Error::Read
-                                              ? "Ollama did not send pull progress for 60 seconds"
-                                              : "Ollama pull request failed: " +
-                                                    httplib::to_string(pullRes.error());
-                    WriteNdjsonError(sink, message);
-                    spdlog::error("ChatServer: /api/pull proxy failed: {}",
-                                  httplib::to_string(pullRes.error()));
+                } catch (const std::exception& e) {
+                    spdlog::error("ChatServer: /api/pull handler threw: {}", e.what());
+                    WriteNdjsonError(sink, std::string("Internal error: ") + e.what());
+                } catch (...) {
+                    spdlog::error("ChatServer: /api/pull handler threw a non-std::exception");
+                    WriteNdjsonError(sink, "Internal error (unknown exception)");
                 }
 
                 sink.done();
@@ -348,29 +386,44 @@ int ChatServer::Run() {
             return;
         }
 
-        json messages = in.value("messages", json::array());
-
-        if (!messages.empty() && messages.back().value("role", std::string{}) == "user") {
-            std::string latest = messages.back().value("content", std::string{});
-            for (const auto& fact : ExtractFacts(latest)) {
-                memory_.AddFact(fact);
-            }
-        }
-
-        auto facts = memory_.AllFacts();
-        if (!facts.empty()) {
-            std::string systemContent =
-                "Known facts about the user, remembered from earlier conversations:\n";
-            for (const auto& fact : facts) {
-                systemContent += "- " + fact + "\n";
-            }
-            messages.insert(messages.begin(), json{{"role", "system"}, {"content", systemContent}});
-        }
-
+        json messages;
         json out;
-        out["model"] = in.value("model", config_.defaultModel);
-        out["messages"] = messages;
-        out["stream"] = true;
+        try {
+            messages = in.value("messages", json::array());
+
+            if (!messages.empty() && messages.back().value("role", std::string{}) == "user") {
+                std::string latest = messages.back().value("content", std::string{});
+                for (const auto& fact : ExtractFacts(latest)) {
+                    memory_.AddFact(fact);
+                }
+            }
+
+            auto facts = memory_.AllFacts();
+            if (!facts.empty()) {
+                std::string systemContent =
+                    "Known facts about the user, remembered from earlier conversations:\n";
+                for (const auto& fact : facts) {
+                    systemContent += "- " + fact + "\n";
+                }
+                messages.insert(messages.begin(),
+                                json{{"role", "system"}, {"content", systemContent}});
+            }
+
+            out["model"] = in.value("model", config_.defaultModel);
+            out["messages"] = messages;
+            out["stream"] = true;
+        } catch (const std::exception& e) {
+            // Building the outgoing request is synchronous, before
+            // set_chunked_content_provider is even registered, so this can
+            // still return a normal (non-streamed) JSON error - unlike the
+            // lambda below, which is already committed to ndjson framing
+            // by the time it runs.
+            spdlog::error("ChatServer: /api/chat request-building threw: {}", e.what());
+            res.status = 500;
+            res.set_content(json{{"error", std::string("Internal error: ") + e.what()}}.dump(),
+                             "application/json");
+            return;
+        }
 
         res.set_chunked_content_provider(
             "application/x-ndjson",
@@ -384,40 +437,54 @@ int ChatServer::Run() {
                     return false;
                 }
 
-                httplib::Client ollama(config_.ollamaHost, config_.ollamaPort);
-                ollama.set_read_timeout(60, 0);
-                ollama.set_write_timeout(600, 0);
-                ollama.set_connection_timeout(10, 0);
+                // Same reasoning as /api/pull above: this used to run with
+                // no exception handling at all, so anything that threw
+                // here (a bad Ollama response shape, a serialization
+                // issue, etc.) surfaced to the client as an opaque,
+                // unlogged HTTP 500 - see this file's set_exception_handler
+                // registration in ChatServer::Run for why that happened.
+                try {
+                    httplib::Client ollama(config_.ollamaHost, config_.ollamaPort);
+                    ollama.set_read_timeout(60, 0);
+                    ollama.set_write_timeout(600, 0);
+                    ollama.set_connection_timeout(10, 0);
 
-                httplib::Request chatReq;
-                chatReq.method = "POST";
-                chatReq.path = "/api/chat";
-                chatReq.set_header("Content-Type", "application/json");
-                chatReq.body = out.dump();
-                bool forwardedError = false;
-                chatReq.response_handler = [&sink, &forwardedError](const httplib::Response& r) {
-                    if (r.status >= 200 && r.status < 300) {
-                        return true;
+                    httplib::Request chatReq;
+                    chatReq.method = "POST";
+                    chatReq.path = "/api/chat";
+                    chatReq.set_header("Content-Type", "application/json");
+                    chatReq.body = out.dump();
+                    bool forwardedError = false;
+                    chatReq.response_handler = [&sink, &forwardedError](const httplib::Response& r) {
+                        if (r.status >= 200 && r.status < 300) {
+                            return true;
+                        }
+
+                        WriteNdjsonError(sink, "Ollama returned HTTP " + std::to_string(r.status));
+                        forwardedError = true;
+                        return false;
+                    };
+                    chatReq.content_receiver = [&sink](const char* data, size_t len, uint64_t,
+                                                        uint64_t) -> bool {
+                        return sink.write(data, len);
+                    };
+
+                    auto chatRes = ollama.send(chatReq);
+                    if (!chatRes && !forwardedError) {
+                        std::string message = chatRes.error() == httplib::Error::Read
+                                                  ? "Ollama did not send chat data for 60 seconds"
+                                                  : "Ollama request failed: " +
+                                                        httplib::to_string(chatRes.error());
+                        WriteNdjsonError(sink, message);
+                        spdlog::error("ChatServer: /api/chat proxy failed: {}",
+                                      httplib::to_string(chatRes.error()));
                     }
-
-                    WriteNdjsonError(sink, "Ollama returned HTTP " + std::to_string(r.status));
-                    forwardedError = true;
-                    return false;
-                };
-                chatReq.content_receiver = [&sink](const char* data, size_t len, uint64_t,
-                                                    uint64_t) -> bool {
-                    return sink.write(data, len);
-                };
-
-                auto chatRes = ollama.send(chatReq);
-                if (!chatRes && !forwardedError) {
-                    std::string message = chatRes.error() == httplib::Error::Read
-                                              ? "Ollama did not send chat data for 60 seconds"
-                                              : "Ollama request failed: " +
-                                                    httplib::to_string(chatRes.error());
-                    WriteNdjsonError(sink, message);
-                    spdlog::error("ChatServer: /api/chat proxy failed: {}",
-                                  httplib::to_string(chatRes.error()));
+                } catch (const std::exception& e) {
+                    spdlog::error("ChatServer: /api/chat streaming handler threw: {}", e.what());
+                    WriteNdjsonError(sink, std::string("Internal error: ") + e.what());
+                } catch (...) {
+                    spdlog::error("ChatServer: /api/chat streaming handler threw a non-std::exception");
+                    WriteNdjsonError(sink, "Internal error (unknown exception)");
                 }
 
                 sink.done();
