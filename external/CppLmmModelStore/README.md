@@ -9,7 +9,7 @@ flowchart LR
   B --> C[ResolveModelHome]
   B --> D[ResolveModelPath]
   B --> E[EnsureModelDir]
-  C --> F[~/.local/share/deepseek/models]
+  C --> F[~/.models]
   D --> G[SanitizePathComponent]
   B -.logs via.-> H[spdlog::spdlog]
 ```
@@ -95,8 +95,15 @@ target_link_libraries(your_target PRIVATE ModelStore::ModelStore)
 - `DEEPSEEK_MODEL_HOME`: Optional override for the global model store.
 - `XDG_DATA_HOME`: Optional base for the default model store.
 
-Default model store:
-- `~/.local/share/deepseek/models`
+Default model store: **`~/.models`**, one folder shared by every app
+(point Ollama at it too with `OLLAMA_MODELS=~/.models`). In order:
+
+1. `DEEPSEEK_MODEL_HOME`, if set.
+2. `~/.models`, if it exists (`~` is `HOME`, or `USERPROFILE` on Windows).
+3. The old default, `$XDG_DATA_HOME/deepseek/models` or
+   `~/.local/share/deepseek/models`, if it exists, so a store made before
+   this change keeps working.
+4. Otherwise `~/.models`, which `EnsureModelDir` creates.
 
 **Windows notes**
 - `getenv` calls are wrapped in `#pragma warning(push)` / `disable :

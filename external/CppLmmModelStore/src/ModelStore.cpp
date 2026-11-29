@@ -19,20 +19,45 @@ namespace {
 #pragma warning(disable : 4996)
 #endif
 
+std::string NonEmptyEnv(const char* name) {
+  const char* v = std::getenv(name);
+  return v ? std::string(v) : std::string();
+}
+
+// The user's home folder: HOME, or USERPROFILE on native Windows shells,
+// which don't set HOME.
+std::string HomeDir() {
+  if (auto home = NonEmptyEnv("HOME"); !home.empty()) return home;
+  return NonEmptyEnv("USERPROFILE");
+}
+
+// One folder holds every model for every app (Ollama's blobs too, with
+// OLLAMA_MODELS pointing at it): DEEPSEEK_MODEL_HOME if set, else
+// ~/.models. A store left at the old default, $XDG_DATA_HOME (or
+// ~/.local/share)/deepseek/models, is still used if it exists and
+// ~/.models doesn't, so nothing already downloaded goes missing.
 std::string ResolveModelHomeInternal() {
-  if (const char* override_dir = std::getenv("DEEPSEEK_MODEL_HOME"); override_dir &&
-      std::string(override_dir).size() > 0) {
+  if (auto override_dir = NonEmptyEnv("DEEPSEEK_MODEL_HOME"); !override_dir.empty()) {
     spdlog::debug("ModelStore: using DEEPSEEK_MODEL_HOME override: {}", override_dir);
     return override_dir;
   }
-  const char* xdg_data_home = std::getenv("XDG_DATA_HOME");
-  const char* home = std::getenv("HOME");
-  std::string base = (xdg_data_home && std::string(xdg_data_home).size() > 0)
-                         ? xdg_data_home
-                         : (home ? std::string(home) + "/.local/share" : ".");
-  std::string resolved = base + "/deepseek/models";
-  spdlog::debug("ModelStore: resolved model home to {}", resolved);
-  return resolved;
+  const std::string home = HomeDir();
+  const std::string shared = (home.empty() ? std::string(".") : home) + "/.models";
+  std::error_code ec;
+  if (std::filesystem::is_directory(shared, ec)) {
+    spdlog::debug("ModelStore: using the shared model folder {}", shared);
+    return shared;
+  }
+  const std::string xdg = NonEmptyEnv("XDG_DATA_HOME");
+  if (!xdg.empty() || !home.empty()) {
+    const std::string legacy = (xdg.empty() ? home + "/.local/share" : xdg) + "/deepseek/models";
+    if (std::filesystem::is_directory(legacy, ec)) {
+      spdlog::debug("ModelStore: using the existing model store {} (~/.models doesn't exist)", legacy);
+      return legacy;
+    }
+  }
+  spdlog::debug("ModelStore: resolved model home to {}", shared);
+  return shared;
 }
 
 #if defined(_MSC_VER)

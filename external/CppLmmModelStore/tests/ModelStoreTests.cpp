@@ -2,6 +2,10 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -76,4 +80,71 @@ TEST(ModelStoreTests, SanitizesColonsInModelNameForWindowsCompatibility) {
   EXPECT_FALSE(ec);
 
   UnsetEnvVar(kEnv);
+}
+
+namespace {
+
+// Saves and restores the variables ResolveModelHome reads.
+class HomeEnv {
+ public:
+  HomeEnv() {
+    for (const char* name : kNames) {
+      const char* v = std::getenv(name);
+      saved_.emplace_back(name, v ? std::optional<std::string>(v) : std::nullopt);
+      UnsetEnvVar(name);
+    }
+    root_ = fs::temp_directory_path() / "modelstore_home_test";
+    fs::remove_all(root_);
+    fs::create_directories(root_);
+    SetEnvVar("HOME", root_.generic_string());
+  }
+  ~HomeEnv() {
+    for (const auto& [name, value] : saved_) {
+      if (value) SetEnvVar(name, *value);
+      else UnsetEnvVar(name);
+    }
+    std::error_code ec;
+    fs::remove_all(root_, ec);
+  }
+  const fs::path& Root() const { return root_; }
+
+ private:
+  static constexpr const char* kNames[] = {"DEEPSEEK_MODEL_HOME", "XDG_DATA_HOME", "HOME", "USERPROFILE"};
+  std::vector<std::pair<const char*, std::optional<std::string>>> saved_;
+  fs::path root_;
+};
+
+}  // namespace
+
+TEST(ModelStoreHome, DefaultsToDotModels) {
+  HomeEnv env;
+  EXPECT_EQ(deepseek::ModelStore::ResolveModelHome(), env.Root().generic_string() + "/.models");
+}
+
+TEST(ModelStoreHome, UsesAnExistingLegacyStoreWhenDotModelsIsMissing) {
+  HomeEnv env;
+  fs::create_directories(env.Root() / ".local/share/deepseek/models");
+  EXPECT_EQ(deepseek::ModelStore::ResolveModelHome(),
+            env.Root().generic_string() + "/.local/share/deepseek/models");
+}
+
+TEST(ModelStoreHome, DotModelsWinsOverTheLegacyStore) {
+  HomeEnv env;
+  fs::create_directories(env.Root() / ".local/share/deepseek/models");
+  fs::create_directories(env.Root() / ".models");
+  EXPECT_EQ(deepseek::ModelStore::ResolveModelHome(), env.Root().generic_string() + "/.models");
+}
+
+TEST(ModelStoreHome, OverrideWinsOverEverything) {
+  HomeEnv env;
+  fs::create_directories(env.Root() / ".models");
+  SetEnvVar("DEEPSEEK_MODEL_HOME", (env.Root() / "elsewhere").generic_string());
+  EXPECT_EQ(deepseek::ModelStore::ResolveModelHome(), (env.Root() / "elsewhere").generic_string());
+}
+
+TEST(ModelStoreHome, UserProfileStandsInForHome) {
+  HomeEnv env;
+  UnsetEnvVar("HOME");
+  SetEnvVar("USERPROFILE", env.Root().generic_string());
+  EXPECT_EQ(deepseek::ModelStore::ResolveModelHome(), env.Root().generic_string() + "/.models");
 }
